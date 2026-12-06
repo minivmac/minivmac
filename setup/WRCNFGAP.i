@@ -50,6 +50,7 @@ LOCALPROC WriteOSXLocalTalkCNFUIOSG(void)
 #if 0
 		WriteDestFileLn("#include <ifaddrs.h>");
 #endif
+		WriteDestFileLn("#include <time.h>");
 		WriteCompCondBool("use_SO_REUSEPORT",
 			(gbk_apifam_osx == gbo_apifam)
 				|| (gbk_apifam_cco == gbo_apifam)
@@ -429,6 +430,7 @@ LOCALPROC WriteCommonCNFUIOSGContents(void)
 		}
 		if (WantLocalTalk || CurUseAllFiles) {
 			WriteDestFileLn("#include <winsock.h>");
+			WriteDestFileLn("#include <time.h>");
 			WriteDestFileLn("#define use_SO_REUSEPORT 0");
 			WriteDestFileLn("#define use_winsock 1");
 		}
