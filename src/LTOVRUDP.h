@@ -16,6 +16,12 @@
 
 /*
 	LocalTalk OVeR User Datagram Protocol
+
+	LToUDP-U Extension: Wi-Fi access points tend to hold multicast
+	frames until the next beacon and never resend them. This extension
+	documented at https://gate.crashing.org/~benh/LToUDP-U.txt enables
+	the opportunistic use of unicast between peers and is backwards
+	compatible.
 */
 
 
@@ -73,9 +79,64 @@ LOCALVAR unsigned int rx_buffer_allocation = 1800;
 LOCALVAR my_SOCKET sock_fd = my_INVALID_SOCKET;
 LOCALVAR blnr udp_ok = falseblnr;
 
+/*
+	The unicast socket, used for all sends. It will receive
+	unicast packets from friendly peers as well.
+*/
+LOCALVAR my_SOCKET uni_fd = my_INVALID_SOCKET;
+LOCALVAR blnr uni_ok = falseblnr;
+
+#define LTU_Port 1954
+#define LTU_ProbeType 0x00
+#define LTU_ProbeLen 7 /* bytes after the LLAP header */
+#define LTU_ProbeSz (3 + LTU_ProbeLen)
+#define LTU_CapUnicast 0x01
+#define LTU_ProbeTimeout 5 /* seconds before the next probe */
+#define LTU_NodeTimeout 10 /* seconds a node stays unicast without
+							  receiving a unicast packet from it */
+
+enum {
+	kLTU_None,
+	kLTU_Tentative, /* we wait for the answer to our probe */
+	kLTU_Unicast
+};
+
+/*
+	Cached state for a node that sends from a port other than 1954
+*/
+struct LTU_Node {
+	ui5b ip; /* network byte order */
+	ui4b port; /* network byte order */
+	ui3b state;
+	time_t received; /* its last unicast packet or answer */
+	time_t probed; /* our last probe to it */
+};
+typedef struct LTU_Node LTU_Node;
+
+/* Cache of peer nodes */
+LOCALVAR LTU_Node LTU_Nodes[256];
+
 #if use_winsock
 LOCALVAR blnr have_winsock = falseblnr;
 #endif
+
+/* non-blocking I/O is good for the soul */
+LOCALPROC set_nonblocking(my_SOCKET fd)
+{
+#if use_winsock
+	int iResult;
+	u_long iMode = 1;
+
+	iResult = ioctlsocket(fd, FIONBIO, &iMode);
+	if (iResult != NO_ERROR) {
+		/*
+			printf("ioctlsocket failed with error: %ld\n", iResult);
+		*/
+	}
+#else
+	fcntl(fd, F_SETFL, O_NONBLOCK);
+#endif
+}
 
 LOCALPROC start_udp(void)
 {
@@ -160,24 +221,35 @@ LOCALPROC start_udp(void)
 #endif
 	}
 
-	/* non-blocking I/O is good for the soul */
-#if use_winsock
-	{
-		int iResult;
-		u_long iMode = 1;
-
-		iResult = ioctlsocket(sock_fd, FIONBIO, &iMode);
-		if (iResult != NO_ERROR) {
-			/*
-				printf("ioctlsocket failed with error: %ld\n", iResult);
-			*/
-		}
-	}
-#else
-	fcntl(sock_fd, F_SETFL, O_NONBLOCK);
-#endif
+	set_nonblocking(sock_fd);
 
 	udp_ok = trueblnr;
+
+	/* the unicast socket: any address, a port the system picks */
+	if (my_INVALID_SOCKET == (uni_fd =
+		socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)))
+	{
+#if UDP_dolog
+		dbglog_writeSockErr("socket uni_fd");
+#endif
+		return;
+	}
+
+	memset((char*)&addr, 0, sizeof(addr));
+	addr.sin_family = AF_INET;
+	addr.sin_addr.s_addr = INADDR_ANY;
+	addr.sin_port = 0;
+
+	if (0 != bind(uni_fd, (struct sockaddr*)&addr, sizeof(addr))) {
+#if UDP_dolog
+		dbglog_writeSockErr("bind uni_fd");
+#endif
+		return;
+	}
+
+	set_nonblocking(uni_fd);
+
+	uni_ok = trueblnr;
 }
 
 LOCALVAR unsigned char *MyRxBuffer = NULL;
@@ -215,6 +287,14 @@ LOCALPROC UnInitLocalTalk(void)
 		}
 	}
 
+	if (my_INVALID_SOCKET != uni_fd) {
+		if (0 != my_closesocket(uni_fd)) {
+#if UDP_dolog
+			dbglog_writeSockErr("my_closesocket uni_fd");
+#endif
+		}
+	}
+
 #if use_winsock
 	if (have_winsock) {
 		if (0 != WSACleanup()) {
@@ -230,11 +310,11 @@ LOCALPROC UnInitLocalTalk(void)
 	}
 }
 
-LOCALPROC embedMyPID(void)
+LOCALPROC putMyPID(ui3p p)
 {
 	/*
-		embeds my process ID in network byte order in the start of the
-		Tx buffer we assume a pid is at most 32 bits.  As far as I know
+		puts my process ID in network byte order at p.
+		we assume a pid is at most 32 bits.  As far as I know
 		there's no actual implementation of POSIX with 64-bit PIDs so we
 		should be ok.
 	*/
@@ -247,35 +327,195 @@ LOCALPROC embedMyPID(void)
 #endif
 
 	for (i = 0; i < 4; i++) {
-		tx_buffer[i] = (v >> (3 - i)*8) & 0xff;
+		p[i] = (v >> (3 - i)*8) & 0xff;
 	}
+}
+
+LOCALPROC embedMyPID(void)
+{
+	/* embeds my process ID at the start of the Tx buffer */
+	putMyPID(tx_buffer);
+}
+
+/*
+	LTU_IsUnicast returns trueblnr if directed data for the node goes
+	to it unicast
+*/
+LOCALFUNC blnr LTU_IsUnicast(LTU_Node *node, time_t now)
+{
+	return (kLTU_Unicast == node->state)
+		&& (now - node->received < LTU_NodeTimeout);
+}
+
+/*
+	LTU_SendTo sends n bytes at p to an address and port, in network
+	byte order, from the unicast socket if there is one
+*/
+LOCALPROC LTU_SendTo(ui3p p, int n, ui5b ip, ui4b port)
+{
+	struct sockaddr_in dest;
+	size_t bytes;
+
+	memset((char*)&dest, 0, sizeof(dest));
+	dest.sin_family = AF_INET;
+	dest.sin_addr.s_addr = ip;
+	dest.sin_port = port;
+
+	bytes = sendto(uni_ok ? uni_fd : sock_fd,
+		(const void *)p, n, 0,
+		(struct sockaddr*)&dest, sizeof(dest));
+#if UDP_dolog
+	dbglog_writeCStr("sent ");
+	dbglog_writeNum(bytes);
+	dbglog_writeCStr(" bytes");
+	dbglog_writeReturn();
+#endif
+	(void) bytes; /* avoid warning about unused */
+}
+
+/*
+	LTU_SendProbe sends a probe (src 0) or the answer to one (dst 0),
+	unicast
+*/
+LOCALPROC LTU_SendProbe(ui5b ip, ui4b port, ui3r dst, ui3r src)
+{
+	ui3b p[4 + LTU_ProbeSz];
+
+	putMyPID(p);
+	p[4] = dst;
+	p[5] = src;
+	p[6] = LTU_ProbeType;
+	p[7] = 0; /* the length, big-endian */
+	p[8] = LTU_ProbeLen;
+	p[9] = 'L'; /* the signature, with its version last */
+	p[10] = 'T';
+	p[11] = 'U';
+	p[12] = 0x01;
+	p[13] = LTU_CapUnicast;
+	LTU_SendTo(p, sizeof(p), ip, port);
+}
+
+/*
+	LTU_HeardUnicast marks a node as accepting unicast at the address
+	and port of the received packet
+*/
+LOCALPROC LTU_HeardUnicast(LTU_Node *node, time_t now)
+{
+	node->ip = MyRxAddress.sin_addr.s_addr;
+	node->port = MyRxAddress.sin_port;
+	node->state = kLTU_Unicast;
+	node->received = now;
+}
+
+/*
+	LTU_Receive learns what it can from the received LLAP packet,
+	of n bytes at p, and returns trueblnr if the packet should
+	not go to the emulated Mac.
+*/
+LOCALFUNC blnr LTU_Receive(ui3p p, int n, blnr unicast)
+{
+	ui3r dst = p[0];
+	ui3r src = p[1];
+	ui3r type = p[2];
+	ui5b ip = MyRxAddress.sin_addr.s_addr;
+	ui4b port = MyRxAddress.sin_port;
+	time_t now = time(NULL);
+	LTU_Node *node;
+
+	/* Is it an invalid type 00 LLAP packet ? */
+	if (LTU_ProbeType == type) {
+		/* It looks like one of ours (probe or probe response) */
+		if ((n >= LTU_ProbeSz) && (0 == memcmp(p + 5, "LTU\001", 4))) {
+			if ((0 == src) && (0 != dst) && (0xFF != dst)) {
+				/* a probe: send a response */
+				LTU_SendProbe(ip, port, 0, dst);
+			} else
+			if ((0 == dst) && (0 != src) && (0xFF != src)
+				&& (0 != (p[9] & LTU_CapUnicast)))
+			{
+				/* It's a response and it matches the cache entry:
+				   mark the peer as unicast capable
+				 */
+				node = &LTU_Nodes[src];
+				if ((kLTU_None != node->state)
+					&& (node->ip == ip) && (node->port == port))
+				{
+					LTU_HeardUnicast(node, now);
+				}
+			}
+		}
+		/* The Mac doesn't need to see this */
+		return trueblnr;
+	}
+
+	/* No valid source node, pass on to the Mac without looking up
+	 * our peer cache
+	 */
+	if ((0 == src) || (0xFF == src)) {
+		return falseblnr;
+	}
+
+	/* Get the cache entry for that peer and act accordingly */
+	node = &LTU_Nodes[src];
+	if (htons(LTU_Port) == port) {
+		/* an old implementation holds the node now */
+		node->state = kLTU_None;
+	} else
+	if (unicast) {
+		/* It's a unicast, we have a friend */
+		LTU_HeardUnicast(node, now);
+	} else
+	if (0x81 != type) { /* Don't look at ENQs */
+		/*
+		  	It's a new node, one at another address or port from what we
+			remember, or one with no unicast for LTU_NodeTimeout: Start
+			again, mark the node tentative and send a probe.
+			An already tentative node gets another probe only the
+			previous one is at least LTU_ProbeTimeout old.
+		*/
+		if ((kLTU_None == node->state)
+			|| (node->ip != ip) || (node->port != port)
+			|| ((kLTU_Unicast == node->state)
+				&& ! LTU_IsUnicast(node, now)))
+		{
+			node->ip = ip;
+			node->port = port;
+			node->state = kLTU_Tentative;
+		} else
+		if ((kLTU_Unicast == node->state)
+			|| (now - node->probed < LTU_ProbeTimeout))
+		{
+			return falseblnr;
+		}
+		node->probed = now;
+		LTU_SendProbe(ip, port, src, 0);
+	}
+
+	return falseblnr;
 }
 
 GLOBALOSGLUPROC LT_TransmitPacket(void)
 {
-	size_t bytes;
 	/* Write the packet to UDP */
 #if UDP_dolog
 	dbglog_writeln("writing to udp");
 #endif
 	embedMyPID();
 	if (udp_ok) {
-		struct sockaddr_in dest;
-		memset((char*)&dest, 0, sizeof(dest));
-		dest.sin_family = AF_INET;
-		dest.sin_addr.s_addr = inet_addr("239.192.76.84");
-		dest.sin_port = htons(1954);
+		ui3r dst = LT_TxBuffer[0];
+		ui3r type = LT_TxBuffer[2];
+		LTU_Node *node = &LTU_Nodes[dst];
 
-		bytes = sendto(sock_fd,
-			(const void *)tx_buffer, LT_TxBuffSz + 4, 0,
-			(struct sockaddr*)&dest, sizeof(dest));
-#if UDP_dolog
-		dbglog_writeCStr("sent ");
-		dbglog_writeNum(bytes);
-		dbglog_writeCStr(" bytes");
-		dbglog_writeReturn();
-#endif
-		(void) bytes; /* avoid warning about unused */
+		/* directed data goes unicast to a node that accepts it */
+		if (((1 == type) || (2 == type)) && (0xFF != dst)
+			&& LTU_IsUnicast(node, time(NULL)))
+		{
+			LTU_SendTo(tx_buffer, LT_TxBuffSz + 4,
+				node->ip, node->port);
+		} else {
+			LTU_SendTo(tx_buffer, LT_TxBuffSz + 4,
+				inet_addr("239.192.76.84"), htons(LTU_Port));
+		}
 	}
 }
 
@@ -382,7 +622,7 @@ LOCALFUNC int packetIsOneISent(void)
 }
 #endif
 
-LOCALFUNC int GetNextPacket(void)
+LOCALFUNC int GetNextPacket(my_SOCKET fd)
 {
 	unsigned char* device_buffer = MyRxBuffer;
 	socklen_t addrlen = sizeof(MyRxAddress);
@@ -390,7 +630,7 @@ LOCALFUNC int GetNextPacket(void)
 #if ! use_winsock
 	errno = 0;
 #endif
-	int bytes = recvfrom(sock_fd, (void *)device_buffer,
+	int bytes = recvfrom(fd, (void *)device_buffer,
 		rx_buffer_allocation, 0,
 		(struct sockaddr*)&MyRxAddress, &addrlen);
 	if (bytes < 0) {
@@ -426,12 +666,16 @@ LOCALFUNC int GetNextPacket(void)
 
 GLOBALOSGLUPROC LT_ReceivePacket(void)
 {
+	blnr unicast;
 	int bytes;
 
-#if ! LT_MayHaveEcho
 label_retry:
-#endif
-	bytes = GetNextPacket();
+	unicast = falseblnr;
+	bytes = GetNextPacket(sock_fd);
+	if ((bytes <= 0) && uni_ok) {
+		unicast = trueblnr;
+		bytes = GetNextPacket(uni_fd);
+	}
 	if (bytes > 0) {
 #if LT_MayHaveEcho
 		CertainlyNotMyPacket = ! pidInPacketIsMine();
@@ -442,6 +686,12 @@ label_retry:
 			goto label_retry;
 		}
 #endif
+
+		if ((bytes >= 4 + 3) && ! pidInPacketIsMine()
+			&& LTU_Receive(MyRxBuffer + 4, bytes - 4, unicast))
+		{
+			goto label_retry;
+		}
 
 		{
 #if UDP_dolog
